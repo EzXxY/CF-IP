@@ -1,0 +1,208 @@
+diff --git a/src/main.c b/src/main.c
+index 9218aa1..58ef731 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -1782,6 +1782,7 @@ int main(int argc, char *argv[])
+             x += payloads_udp_selftest();
+             x += blackrock_selftest();
+             x += rawsock_selftest();
++            x += stack_arpv4_selftest();
+             x += lcg_selftest();
+             x += template_selftest();
+             x += ranges_selftest();
+diff --git a/src/pixie-timer.c b/src/pixie-timer.c
+index e84eca0..74ec298 100644
+--- a/src/pixie-timer.c
++++ b/src/pixie-timer.c
+@@ -54,6 +54,7 @@ getFILETIMEoffset(void)
+     return (t);
+ }
+ 
++#if !defined(__MINGW32__)
+ int
+ clock_gettime(int X, struct timeval *tv)
+ {
+@@ -94,6 +95,7 @@ clock_gettime(int X, struct timeval *tv)
+     tv->tv_usec = t.QuadPart % 1000000;
+     return (0);
+ }
++#endif
+ 
+ 
+ uint64_t
+diff --git a/src/stack-arpv4.c b/src/stack-arpv4.c
+index ce49cab..fb5dfd3 100755
+--- a/src/stack-arpv4.c
++++ b/src/stack-arpv4.c
+@@ -53,11 +53,12 @@ proto_arp_parse(struct ARP_IncomingRequest *arp,
+                 const unsigned char px[], unsigned offset, unsigned max)
+ {
+ 
++    arp->is_valid = 0; /* not valid yet */
++
+     /*
+      * parse the header
+      */
+     VERIFY_REMAINING(8);
+-    arp->is_valid = 0; /* not valid yet */
+ 
+     arp->hardware_type = px[offset]<<8 | px[offset+1];
+     arp->protocol_type = px[offset+2]<<8 | px[offset+3];
+@@ -94,6 +95,39 @@ proto_arp_parse(struct ARP_IncomingRequest *arp,
+ }
+ 
+ 
++/****************************************************************************
++ * Parse an Ethernet ARP frame, skipping any 802.1Q/802.1ad VLAN tags.
++ ****************************************************************************/
++static void
++proto_arp_parse_ethernet(struct ARP_IncomingRequest *arp,
++                         const unsigned char px[], unsigned length)
++{
++    unsigned offset = 12;
++
++    arp->is_valid = 0;
++
++    for (;;) {
++        unsigned ethertype;
++
++        if (offset + 2 > length)
++            return;
++        ethertype = px[offset] << 8 | px[offset + 1];
++        offset += 2;
++
++        if (ethertype == 0x0806) {
++            proto_arp_parse(arp, px, offset, length);
++            return;
++        }
++
++        if (ethertype != 0x8100 && ethertype != 0x88A8 && ethertype != 0x9100)
++            return;
++        if (offset + 2 > length)
++            return;
++        offset += 2; /* skip the VLAN TCI */
++    }
++}
++
++
+ /****************************************************************************
+  * Resolve the IP address into a MAC address. Do this synchronously, meaning,
+  * we'll stop and wait for the response. This is done at program startup,
+@@ -213,19 +247,11 @@ stack_arp_resolve(struct Adapter *adapter,
+         if (err != 0)
+             continue;
+ 
+-        if (adapter->is_vlan && px[17] != 6)
+-            continue;
+-        if (!adapter->is_vlan && px[13] != 6)
+-            continue;
+-
+-
+         /*
+-         * Parse the response as an ARP packet
++         * Parse the response as an ARP packet. The gateway may add one or
++         * more VLAN tags even when --vlan wasn't explicitly configured.
+          */
+-        if (adapter->is_vlan)
+-            proto_arp_parse(&response, px, 18, length);
+-        else
+-            proto_arp_parse(&response, px, 14, length);
++        proto_arp_parse_ethernet(&response, px, length);
+ 
+         /* Is this an ARP packet? */
+         if (!response.is_valid) {
+@@ -272,7 +298,82 @@ stack_arp_resolve(struct Adapter *adapter,
+     return 1;
+ }
+ 
+-    
++
++/****************************************************************************
++ * Regression tests for ARP frames with and without VLAN tags.
++ ****************************************************************************/
++int
++stack_arpv4_selftest(void)
++{
++    unsigned char frame[72];
++    struct ARP_IncomingRequest arp;
++    static const unsigned char arp_reply[28] = {
++        0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x02,
++        0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xC0, 0xA8,
++        0x00, 0x01, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
++        0xC0, 0xA8, 0x00, 0x02
++    };
++
++#define CHECK(x) do { \
++        if (!(x)) { \
++            fprintf(stderr, "[-] stack-arpv4 selftest failed at line %d\n", __LINE__); \
++            return 1; \
++        } \
++    } while (0)
++
++    memset(frame, 0, sizeof(frame));
++    memcpy(frame + 0, "\x00\x11\x22\x33\x44\x55", 6);
++    memcpy(frame + 6, "\x66\x77\x88\x99\xAA\xBB", 6);
++    memcpy(frame + 12, "\x08\x06", 2);
++    memcpy(frame + 14, arp_reply, sizeof(arp_reply));
++
++    /* Ordinary Ethernet ARP reply. */
++    proto_arp_parse_ethernet(&arp, frame, 60);
++    CHECK(arp.is_valid);
++    CHECK(arp.opcode == 2);
++    CHECK(arp.ip_src == 0xC0A80001);
++    CHECK(arp.ip_dst == 0xC0A80002);
++    CHECK(memcmp(arp.mac_src, frame + 6, 6) == 0);
++    CHECK(memcmp(arp.mac_dst, frame + 0, 6) == 0);
++
++    /* A gateway can tag its reply even when --vlan was not specified. */
++    memmove(frame + 18, frame + 14, sizeof(arp_reply));
++    memcpy(frame + 12, "\x81\x00\x00\x64\x08\x06", 6);
++    proto_arp_parse_ethernet(&arp, frame, 64);
++    CHECK(arp.is_valid);
++    CHECK(arp.opcode == 2);
++    CHECK(arp.ip_src == 0xC0A80001);
++    CHECK(arp.ip_dst == 0xC0A80002);
++    CHECK(memcmp(arp.mac_src, frame + 6, 6) == 0);
++
++    /* Also handle QinQ/service-provider tagging. */
++    memmove(frame + 22, frame + 18, sizeof(arp_reply));
++    memcpy(frame + 12, "\x88\xA8\x00\x0A\x81\x00\x00\x64\x08\x06", 10);
++    proto_arp_parse_ethernet(&arp, frame, 68);
++    CHECK(arp.is_valid);
++    CHECK(arp.opcode == 2);
++    CHECK(arp.ip_src == 0xC0A80001);
++    CHECK(arp.ip_dst == 0xC0A80002);
++
++    /* Reject non-ARP and truncated frames, including after a valid parse. */
++    memcpy(frame + 12, "\x08\x00", 2);
++    proto_arp_parse_ethernet(&arp, frame, 60);
++    CHECK(!arp.is_valid);
++
++    memcpy(frame + 12, "\x81\x00\x00\x64", 4);
++    proto_arp_parse_ethernet(&arp, frame, 16);
++    CHECK(!arp.is_valid);
++
++    memcpy(frame + 12, "\x08\x06", 2);
++    memcpy(frame + 14, arp_reply, sizeof(arp_reply));
++    proto_arp_parse_ethernet(&arp, frame, 60);
++    CHECK(arp.is_valid);
++    proto_arp_parse_ethernet(&arp, frame, 20);
++    CHECK(!arp.is_valid);
++
++#undef CHECK
++    return 0;
++}
+ 
+ 
+ /****************************************************************************
+diff --git a/src/stack-arpv4.h b/src/stack-arpv4.h
+index 3f62833..a6de1f0 100644
+--- a/src/stack-arpv4.h
++++ b/src/stack-arpv4.h
+@@ -34,4 +34,6 @@ int stack_arp_resolve(struct Adapter *adapter,
+     ipv4address_t my_ipv4, macaddress_t my_mac_address,
+     ipv4address_t your_ipv4, macaddress_t *your_mac_address);
+ 
++int stack_arpv4_selftest(void);
++
+ #endif
